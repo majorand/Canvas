@@ -1,9 +1,18 @@
-import { mkdir, cp, copyFile, writeFile, readdir, readFile } from 'node:fs/promises';
+import { mkdir, cp, copyFile, writeFile, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = await realpath(fileURLToPath(new URL('../', import.meta.url)));
 const dist = path.join(root, 'dist');
+// A retained build directory can still contain assets removed from source.
+const existingOutput = await realpath(dist).catch(error => {
+  if (error.code === 'ENOENT') return null;
+  throw error;
+});
+if (existingOutput) {
+  if (existingOutput !== dist) throw new Error('The build output must be the website dist directory');
+  await rm(dist, { recursive: true });
+}
 await mkdir(dist, { recursive: true });
 await cp(path.join(root, 'public'), dist, { recursive: true });
 const vendorFiles = [];
