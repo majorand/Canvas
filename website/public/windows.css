@@ -36,4 +36,3 @@
 .maximized [data-window-resize],:fullscreen [data-window-resize]{display:none}
 @media(max-width:640px){.window-titlebar{padding:5px 8px;gap:4px}.window-titlebar>span{font-size:11px}.window-actions button{padding:6px;font-size:10px}.window-hint{padding:8px 12px}.header{height:auto;min-height:73px;padding-block:10px}}
 @media(max-width:480px){.header{flex-wrap:wrap;gap:10px}.header-actions{width:100%;justify-content:flex-start;row-gap:6px}}
-#notice a { font-weight: 650; text-decoration: underline; text-underline-offset: 0.15em; }

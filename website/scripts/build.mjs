@@ -27,6 +27,12 @@ for (const [pkg, files, folder] of [
     vendorFiles.push(path.join(dist, folder, file));
   }
 }
+// Load the HTTP/1.1-only client on demand for protocol compatibility.
+for (const [source, target] of [['minimal/epoxy-bundled.js', 'epoxy-http1.mjs'], ['LICENSE', 'epoxy-http1.LICENSE.txt']]) {
+  const file = path.join(dist, 'transport', target);
+  await copyFile(path.join(root, 'node_modules/@mercuryworkshop/epoxy-tls', source), file);
+  vendorFiles.push(file);
+}
 const backendOrigin = 'https://canvas-backend-majorand.onrender.com';
 // GitHub Pages (--pages) and Netlify (NETLIFY=true) share this injection.
 // WISP_URL and AUTH_API_URL override the Render defaults when they are set.
