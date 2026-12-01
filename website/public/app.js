@@ -2,28 +2,15 @@ import { authorizedRelayUrl, signOut } from './auth-client.mjs';
 import { normalizeAddress, resolveRemoteUrl } from './url.mjs';
 import { appUrl, controllerPaths, prepareWorker } from './runtime.mjs';
 import { RelayTransport } from './relay-transport.mjs';
+import { HttpCompatibleTransport } from './http-compatible-transport.mjs';
+import { createHttp1Transport } from './http1-transport.mjs';
 import { recordNavigation, startPresence } from './member-activity.mjs';
 import { initWorkspaceWindows } from './workspace-windows.mjs';
 import { createBrowserTabs } from './browser-tabs.mjs';
-import { youtubeDestination } from './youtube-url.mjs';
 const $ = id => document.getElementById(id);
 const address = $('address');
 let controller, frame, initPromise, activeTransport, browserTabs, currentUrl = '';
-function notice(message = '', directUrl = '') {
-  const output=$('notice');
-  output.replaceChildren();
-  output.textContent=message;
-  output.hidden=!message;
-  if(directUrl){
-    const link=document.createElement('a');
-    link.id='youtube-direct-link';
-    link.href=directUrl;
-    link.target='_blank';
-    link.rel='noopener noreferrer';
-    link.textContent=' Open on YouTube ↗';
-    output.append(link);
-  }
-}
+function notice(message = '') { $('notice').textContent = message; $('notice').hidden = !message; }
 function paintTab(tab) {
   if(!tab || tab.closed || browserTabs.active!==tab)return;
   frame=tab.frame;currentUrl=tab.url;address.value=tab.url;
@@ -33,36 +20,13 @@ function paintTab(tab) {
   document.body.classList.toggle('browsing',browsing);
   for(const id of ['landing','start-content','footer'])$(id).hidden=browsing;
   $('workspace').hidden=!browsing;$('navigation').hidden=!browsing;
-  notice(tab.warning,tab.directUrl);
+  notice(tab.warning);
 }
-function tabWarning(tab,message,directUrl='') { if(!tab || tab.closed)return;tab.warning=message;tab.directUrl=directUrl;if(browserTabs.active===tab)notice(message,directUrl); }
+function tabWarning(tab,message) { if(!tab || tab.closed)return;tab.warning=message;if(browserTabs.active===tab)notice(message); }
 function closeTab(tab) {
   clearTimeout(tab.timer);
   if(controller?.frames && tab.frame){const index=controller.frames.indexOf(tab.frame);if(index>=0)controller.frames.splice(index,1);}
   for(const dispose of tab.disposers || [])dispose();
-}
-function directYouTube(input,{base,tab=browserTabs?.active,userInitiated=false}={}) {
-  const target=youtubeDestination(input,base);
-  if(!target)return false;
-  if(tab?.closed)return true;
-  if(userInitiated){
-    // noopener can return null even when opening succeeds. Always supply a normal
-    // clickable link rather than guessing whether the browser blocked the tab.
-    try{
-      window.open(target.url,'_blank','noopener,noreferrer');
-    }catch{}
-  }else{
-    clearTimeout(tab?.timer);
-  }
-  const message=userInitiated
-    ? 'YouTube opens directly in a separate tab. If it did not open, use this link.'
-    : 'Open this video or page directly on YouTube in a separate tab.';
-  if(tab){
-    tabWarning(tab,message,target.url);
-  }else{
-    notice(message,target.url);
-  }
-  return true;
 }
 function setConnection(online) { $('connection').textContent = online ? 'Relay connected' : 'Relay unavailable'; $('connection').className = `status ${online ? 'online' : 'offline'}`; }
 async function checkRelay(refresh = false) {
@@ -83,7 +47,7 @@ async function newTransport() {
       const client = new EpoxyTransport.default({ wisp: await authorizedRelayUrl() });
       try { await withTimeout(client.init(), 20000, 'The transport could not start. Check your connection and try Reconnect.'); }
       catch (error) { client.client?.free(); throw error; }
-      return client;
+      return new HttpCompatibleTransport(client, async () => createHttp1Transport(await authorizedRelayUrl()));
     },
     healthy: async client => {
       const probe = client.request(new URL('https://example.com/'), 'HEAD', null, [], undefined).then(response => {
@@ -118,21 +82,11 @@ function attachFrame(tab) {
     const update = input => {
       const url = resolveRemoteUrl(input, context.client.url.href || tab.url);
       if (!url || !currentFrame()) return;
-      // Redirects and automatic navigation offer a link without opening popups.
-      if(directYouTube(url.href,{tab}))return;
-      if(tab.directUrl){tab.warning='';tab.directUrl='';}
       browserTabs.update(tab,{url:url.href,title:context.window.document.title?.trim().slice(0,80) || url.hostname,status:url.hostname});
       recordNavigation(url.href);
       clearTimeout(tab.timer);
       paintTab(tab);
     };
-    const clicked=event=>{
-      if(!currentFrame() || event.defaultPrevented || event.button!==0 || event.isTrusted===false || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)return;
-      const link=event.target?.closest?.('a[href]');
-      if(link && !link.hasAttribute?.('download') && directYouTube(link.href,{base:context.client.url.href,tab,userInitiated:true})){event.preventDefault();event.stopImmediatePropagation();}
-    };
-    context.window.document.addEventListener('click',clicked,true);
-    tab.disposers.push(()=>context.window.document.removeEventListener('click',clicked,true));
     update(context.client.url.href);
     if(!currentFrame())return;
     $scramjet.Tap.tap(context.client.hooks.lifecycle.navigate, (_context, props) => update(props.url));
@@ -152,9 +106,6 @@ function attachFrame(tab) {
   // Match upstream CatchEscapedLinksPlugin so new-tab links retain the workspace.
   $scramjet.Tap.tap(tabFrame.hooks.fetch.intercept, (context, props) => {
     if(!currentFrame())return;
-    if(!context.parsed.isIframe && ['document','iframe'].includes(context.parsed.destination) && directYouTube(context.parsed.url.href,{tab})){
-      props.response={body:'',status:204,statusText:'No Content',headers:$scramjet.ScramjetHeaders.fromRawHeaders([])};return;
-    }
     if (context.parsed.destination !== 'document') return;
     const remote = resolveRemoteUrl(context.parsed.url);
     if (!remote) return;
@@ -169,6 +120,12 @@ function attachFrame(tab) {
     const media = /(^|\.)googlevideo\.com$/.test(url.hostname);
     if (!media && context.parsed.isIframe) return;
     if (!media && !['document', 'iframe'].includes(context.parsed.destination)) return;
+    if (media) {
+      tabWarning(tab, props.response.status === 429
+        ? 'A media request was rate limited. Some video or audio may be unavailable.'
+        : 'A media request was denied. Other parts of the page may still work.');
+      return;
+    }
     const warning = props.response.status === 429
       ? 'This website is limiting requests from the relay. Wait before retrying, or use Open original.'
       : 'This website denied access through the relay. It may require sign-in or verification, or block shared server addresses. Use Open original if verification or playback will not work here.';
@@ -180,18 +137,12 @@ function attachFrame(tab) {
   });
   return tabFrame;
 }
-async function navigate(input,tab=browserTabs.active,{userInitiated=false}={}) {
+async function navigate(input,tab=browserTabs.active) {
   $('go').disabled = true;
   try {
     const url = normalizeAddress(input);
-    if(directYouTube(url,{tab,userInitiated})){
-      if(!userInitiated)history.replaceState(null,'',appUrl('workspace.html'));
-      if(tab===browserTabs.active)address.value=tab.url;
-      if(!activeTransport)checkRelay().catch(()=>setConnection(false));
-      return;
-    }
     if(!tab || tab.closed)return;
-    tab.warning='';tab.directUrl='';
+    tab.warning='';
     recordNavigation(url);
     browserTabs.update(tab,{url,title:new URL(url).hostname,status:'Loading '+new URL(url).hostname+'…'});paintTab(tab);
     if (!initPromise) initPromise = initialize().catch(error => { initPromise = null; throw error; });
@@ -205,7 +156,7 @@ async function navigate(input,tab=browserTabs.active,{userInitiated=false}={}) {
   } catch (error) { if(tab)tabWarning(tab,error.message || 'Unable to open this website.'); }
   finally { $('go').disabled = false; }
 }
-$('address-form').addEventListener('submit', event => { event.preventDefault(); navigate(address.value,browserTabs.active,{userInitiated:event.isTrusted!==false}); });
+$('address-form').addEventListener('submit', event => { event.preventDefault(); navigate(address.value); });
 $('blank-launch').hidden = window.self !== window.top;
 $('open-blank').addEventListener('click', () => {
   // Open synchronously during the click so browser popup rules can allow it.
@@ -256,7 +207,7 @@ $('open-blank').addEventListener('click', () => {
     notice('This browser could not open the about:blank workspace. You can continue browsing in this tab.');
   }
 });
-document.querySelectorAll('[data-url]').forEach(button => button.addEventListener('click', event => navigate(button.dataset.url,browserTabs.active,{userInitiated:event.isTrusted!==false})));
+document.querySelectorAll('[data-url]').forEach(button => button.addEventListener('click', () => navigate(button.dataset.url)));
 $('home').addEventListener('click', () => browserTabs.add());
 $('back').addEventListener('click', () => frame?.back());
 $('forward').addEventListener('click', () => frame?.forward());

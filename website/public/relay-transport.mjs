@@ -70,7 +70,11 @@ export class RelayTransport {
   connect(...args) { return this.transport.connect(...args); }
   dispose(transport) {
     // Release retired WASM clients and their connection pools.
-    try { if (transport?.client?.free) transport.client.free(); else transport?.session?.close(); } catch {}
+    try {
+      if (typeof transport?.close === 'function') transport.close();
+      else if (transport?.client?.free) transport.client.free();
+      else transport?.session?.close();
+    } catch {}
   }
   close() { if (this.closed) return; this.closed = true; this.ready = false; this.dispose(this.transport); }
 }

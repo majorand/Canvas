@@ -27,6 +27,12 @@ for (const [pkg, files, folder] of [
     vendorFiles.push(path.join(dist, folder, file));
   }
 }
+// Load the HTTP/1.1-only client on demand for protocol compatibility.
+for (const [source, target] of [['minimal/epoxy-bundled.js', 'epoxy-http1.mjs'], ['LICENSE', 'epoxy-http1.LICENSE.txt']]) {
+  const file = path.join(dist, 'transport', target);
+  await copyFile(path.join(root, 'node_modules/@mercuryworkshop/epoxy-tls', source), file);
+  vendorFiles.push(file);
+}
 const backendOrigin = 'https://canvas-backend-majorand.onrender.com';
 const wisp = process.env.WISP_URL || (process.argv.includes('--pages') ? backendOrigin.replace('https:', 'wss:') + '/api/wisp/' : '');
 if (wisp) {
