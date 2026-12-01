@@ -20,20 +20,18 @@ async function fixture() {
 }
 const rejected = (promise,status) => assert.rejects(promise,error => error instanceof AccessError && error.status === status);
 
-test('video APIs require a valid member with workspace permission before contacting public sources',async()=>{
-  const {service,admin,member}=await fixture();let calls=0;
-  const server=createAppServer({apiHandler:createAccessHandler(()=>service,{run:async()=>{calls++;return {sources:[],fallback:'embed'};}},{run:async()=>{calls++;return {items:[]};}})});
+test('retired video actions are unavailable while account and relay actions still work',async()=>{
+  const {service,member}=await fixture();
+  const server=createAppServer({apiHandler:createAccessHandler(()=>service)});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   try {
     const base='http://127.0.0.1:'+server.address().port;
-    const request=(token,action)=>fetch(base+'/api/access',{method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify({action,id:'aqz-KE-bpKQ'})});
-    for(const action of ['video-resolve','video-search','video-feed']){assert.equal((await request('',action)).status,401);assert.equal((await request(admin.token,action)).status,401);}
-    assert.equal(calls,0);
-    for(const action of ['video-resolve','video-search','video-feed'])assert.equal((await request(member.token,action)).status,200);
-    assert.equal(calls,3);
-    await service.dispatch('update-user',{id:member.user.id,can_browse:false},admin.token,'1');
-    for(const action of ['video-resolve','video-search','video-feed'])assert.equal((await request(member.token,action)).status,403);
-    assert.equal(calls,3);
+    const request=action=>fetch(base+'/api/access',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+member.token},body:JSON.stringify({action})});
+    for(const action of ['video-resolve','video-search','video-feed']){
+      const response=await request(action);assert.equal(response.status,404);assert.equal((await response.json()).error,'Unknown action.');
+    }
+    assert.equal((await request('me')).status,200);
+    assert.equal((await request('relay')).status,200);
   }finally{await new Promise(resolve=>server.close(resolve));}
 });
 

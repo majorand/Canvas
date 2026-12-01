@@ -8,8 +8,22 @@ import { createBrowserTabs } from './browser-tabs.mjs';
 import { youtubeDestination } from './youtube-url.mjs';
 const $ = id => document.getElementById(id);
 const address = $('address');
-let controller, frame, initPromise, activeTransport, windowTools, browserTabs, currentUrl = '';
-function notice(message = '') { $('notice').textContent = message; $('notice').hidden = !message; }
+let controller, frame, initPromise, activeTransport, browserTabs, currentUrl = '';
+function notice(message = '', directUrl = '') {
+  const output=$('notice');
+  output.replaceChildren();
+  output.textContent=message;
+  output.hidden=!message;
+  if(directUrl){
+    const link=document.createElement('a');
+    link.id='youtube-direct-link';
+    link.href=directUrl;
+    link.target='_blank';
+    link.rel='noopener noreferrer';
+    link.textContent=' Open on YouTube ↗';
+    output.append(link);
+  }
+}
 function paintTab(tab) {
   if(!tab || tab.closed || browserTabs.active!==tab)return;
   frame=tab.frame;currentUrl=tab.url;address.value=tab.url;
@@ -19,21 +33,36 @@ function paintTab(tab) {
   document.body.classList.toggle('browsing',browsing);
   for(const id of ['landing','start-content','footer'])$(id).hidden=browsing;
   $('workspace').hidden=!browsing;$('navigation').hidden=!browsing;
-  notice(tab.warning);
+  notice(tab.warning,tab.directUrl);
 }
-function tabWarning(tab,message) { if(!tab || tab.closed)return;tab.warning=message;if(browserTabs.active===tab)notice(message); }
+function tabWarning(tab,message,directUrl='') { if(!tab || tab.closed)return;tab.warning=message;tab.directUrl=directUrl;if(browserTabs.active===tab)notice(message,directUrl); }
 function closeTab(tab) {
   clearTimeout(tab.timer);
   if(controller?.frames && tab.frame){const index=controller.frames.indexOf(tab.frame);if(index>=0)controller.frames.splice(index,1);}
   for(const dispose of tab.disposers || [])dispose();
 }
-function retireYouTubePage(sourceTab) {
-  const tab=sourceTab || browserTabs?.active;
-  if(!tab || tab.closed || !browserTabs.all.includes(tab) || !youtubeDestination(tab.url))return;
-  closeTab(tab);tab.frame=null;tab.disposers=[];tab.timer=null;
-  tab.element.src='about:blank';
-  browserTabs.update(tab,{url:'',title:'New tab',status:'',warning:'Opened YouTube in the video viewer.'});
-  paintTab(tab);
+function directYouTube(input,{base,tab=browserTabs?.active,userInitiated=false}={}) {
+  const target=youtubeDestination(input,base);
+  if(!target)return false;
+  if(tab?.closed)return true;
+  if(userInitiated){
+    // noopener can return null even when opening succeeds. Always supply a normal
+    // clickable link rather than guessing whether the browser blocked the tab.
+    try{
+      window.open(target.url,'_blank','noopener,noreferrer');
+    }catch{}
+  }else{
+    clearTimeout(tab?.timer);
+  }
+  const message=userInitiated
+    ? 'YouTube opens directly in a separate tab. If it did not open, use this link.'
+    : 'Open this video or page directly on YouTube in a separate tab.';
+  if(tab){
+    tabWarning(tab,message,target.url);
+  }else{
+    notice(message,target.url);
+  }
+  return true;
 }
 function setConnection(online) { $('connection').textContent = online ? 'Relay connected' : 'Relay unavailable'; $('connection').className = `status ${online ? 'online' : 'offline'}`; }
 async function checkRelay(refresh = false) {
@@ -86,25 +115,25 @@ function attachFrame(tab) {
     if(!currentFrame())return;
     if (!context.isTopLevel) return;
     for(const dispose of tab.disposers)dispose();tab.disposers=[];
-    const update = (input,committed=false) => {
+    const update = input => {
       const url = resolveRemoteUrl(input, context.client.url.href || tab.url);
       if (!url || !currentFrame()) return;
-      // A navigation intent is followed by the fetch hook; avoid opening twice.
-      if(!committed && youtubeDestination(url.href))return;
+      // Redirects and automatic navigation offer a link without opening popups.
+      if(directYouTube(url.href,{tab}))return;
+      if(tab.directUrl){tab.warning='';tab.directUrl='';}
       browserTabs.update(tab,{url:url.href,title:context.window.document.title?.trim().slice(0,80) || url.hostname,status:url.hostname});
       recordNavigation(url.href);
       clearTimeout(tab.timer);
-      if(committed && windowTools?.openYouTube(url.href,undefined,tab))return;
       paintTab(tab);
     };
     const clicked=event=>{
-      if(!currentFrame() || event.defaultPrevented || event.button!==0)return;
+      if(!currentFrame() || event.defaultPrevented || event.button!==0 || event.isTrusted===false || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)return;
       const link=event.target?.closest?.('a[href]');
-      if(link && windowTools?.openYouTube(link.href,context.client.url.href,tab)){event.preventDefault();event.stopImmediatePropagation();}
+      if(link && !link.hasAttribute?.('download') && directYouTube(link.href,{base:context.client.url.href,tab,userInitiated:true})){event.preventDefault();event.stopImmediatePropagation();}
     };
     context.window.document.addEventListener('click',clicked,true);
     tab.disposers.push(()=>context.window.document.removeEventListener('click',clicked,true));
-    update(context.client.url.href,true);
+    update(context.client.url.href);
     if(!currentFrame())return;
     $scramjet.Tap.tap(context.client.hooks.lifecycle.navigate, (_context, props) => update(props.url));
     const refreshTitle=()=>{const title=context.window.document.title?.trim().slice(0,80) || (tab.url?new URL(tab.url).hostname:'New tab');if(currentFrame() && title!==tab.title)browserTabs.update(tab,{title});};
@@ -123,7 +152,7 @@ function attachFrame(tab) {
   // Match upstream CatchEscapedLinksPlugin so new-tab links retain the workspace.
   $scramjet.Tap.tap(tabFrame.hooks.fetch.intercept, (context, props) => {
     if(!currentFrame())return;
-    if(!context.parsed.isIframe && ['document','iframe'].includes(context.parsed.destination) && windowTools?.openYouTube(context.parsed.url.href,undefined,tab)){
+    if(!context.parsed.isIframe && ['document','iframe'].includes(context.parsed.destination) && directYouTube(context.parsed.url.href,{tab})){
       props.response={body:'',status:204,statusText:'No Content',headers:$scramjet.ScramjetHeaders.fromRawHeaders([])};return;
     }
     if (context.parsed.destination !== 'document') return;
@@ -151,17 +180,18 @@ function attachFrame(tab) {
   });
   return tabFrame;
 }
-async function navigate(input,tab=browserTabs.active) {
+async function navigate(input,tab=browserTabs.active,{userInitiated=false}={}) {
   $('go').disabled = true;
   try {
     const url = normalizeAddress(input);
-    if(windowTools?.openYouTube(url,undefined,tab)){
-      history.replaceState(null,'',appUrl('workspace.html'));
-      if(!activeTransport)checkRelay().catch(error=>notice(error.message));
+    if(directYouTube(url,{tab,userInitiated})){
+      if(!userInitiated)history.replaceState(null,'',appUrl('workspace.html'));
+      if(tab===browserTabs.active)address.value=tab.url;
+      if(!activeTransport)checkRelay().catch(()=>setConnection(false));
       return;
     }
     if(!tab || tab.closed)return;
-    tab.warning='';
+    tab.warning='';tab.directUrl='';
     recordNavigation(url);
     browserTabs.update(tab,{url,title:new URL(url).hostname,status:'Loading '+new URL(url).hostname+'…'});paintTab(tab);
     if (!initPromise) initPromise = initialize().catch(error => { initPromise = null; throw error; });
@@ -175,7 +205,7 @@ async function navigate(input,tab=browserTabs.active) {
   } catch (error) { if(tab)tabWarning(tab,error.message || 'Unable to open this website.'); }
   finally { $('go').disabled = false; }
 }
-$('address-form').addEventListener('submit', event => { event.preventDefault(); navigate(address.value); });
+$('address-form').addEventListener('submit', event => { event.preventDefault(); navigate(address.value,browserTabs.active,{userInitiated:event.isTrusted!==false}); });
 $('blank-launch').hidden = window.self !== window.top;
 $('open-blank').addEventListener('click', () => {
   // Open synchronously during the click so browser popup rules can allow it.
@@ -226,7 +256,7 @@ $('open-blank').addEventListener('click', () => {
     notice('This browser could not open the about:blank workspace. You can continue browsing in this tab.');
   }
 });
-document.querySelectorAll('[data-url]').forEach(button => button.addEventListener('click', () => navigate(button.dataset.url)));
+document.querySelectorAll('[data-url]').forEach(button => button.addEventListener('click', event => navigate(button.dataset.url,browserTabs.active,{userInitiated:event.isTrusted!==false})));
 $('home').addEventListener('click', () => browserTabs.add());
 $('back').addEventListener('click', () => frame?.back());
 $('forward').addEventListener('click', () => frame?.forward());
@@ -245,7 +275,6 @@ $('settings-open').addEventListener('click', () => $('settings').showModal());
 $('sign-out').addEventListener('click', signOut);
 startPresence('workspace', error => {
   activeTransport?.close();
-  windowTools?.closePlayers();
   for(const tab of [...browserTabs.all]){closeTab(tab);tab.closed=true;tab.element.src='about:blank';tab.element.remove();}
   document.body.classList.add('auth-loading');
   $('auth-status').hidden = false; $('auth-status-text').textContent = error.message;
@@ -280,4 +309,4 @@ workspaceReady.then(registration => {
   if (!registration) return;
   if (initialUrl) navigate(initialUrl); else checkRelay().catch(error => notice(error.message));
 }).catch(error => { setConnection(false); notice(error.message); });
-windowTools = initWorkspaceWindows({currentUrl:()=>currentUrl,onOpen:retireYouTubePage});
+initWorkspaceWindows();

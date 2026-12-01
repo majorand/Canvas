@@ -16,15 +16,17 @@ const [appSource, coreSource] = await Promise.all([
 
 // Execute the actual application hooks with the pinned core's Tap implementation.
 // Browser rendering and network I/O remain isolated deterministic fixtures.
-async function workspaceFixture(t) {
+async function workspaceFixture(t,options={}) {
   const {document:browserDocument,element,elements}=tabDocument();
   const timers = new Set();
   const windowListeners = new Map();
   const workerListeners = new Map();
   const replacements = [];
+  const opened = [];
+  const historyUpdates = [];
   const controllers = [];
   const transports = [];
-  let transportFailure,windowOptions;
+  let transportFailure;
   const lookup=browserDocument.getElementById;
   browserDocument.getElementById=id=>lookup(id)||element(id);
   class ProbeSocket {
@@ -46,8 +48,9 @@ async function workspaceFixture(t) {
     Window: class {}, WorkerGlobalScope: class {},
     navigator: { userAgent: 'Isolated application test', serviceWorker: { addEventListener: (name, cb) => workerListeners.set(name, cb) } },
     document: browserDocument,
-    location: { href: 'https://majorand.github.io/Canvas/workspace.html', replace: url => replacements.push(url) },
-    history: { replaceState() {} },
+    location: { href: options.href || 'https://majorand.github.io/Canvas/workspace.html', replace: url => replacements.push(url) },
+    history: { replaceState(_state,_title,url){historyUpdates.push(url);} },
+    open:(...args)=>{opened.push(args);if(options.openError)throw options.openError;return null;},
     setTimeout(callback, delay) {
       const timer = setTimeout(callback, delay);
       timer.unref(); timers.add(timer); return timer;
@@ -60,7 +63,7 @@ async function workspaceFixture(t) {
     controllerPaths,
     prepareWorker: async () => ({ active: {} }),
     accountApi: async () => ({}),
-    recordNavigation() {}, startPresence() {},initWorkspaceWindows:options=>{windowOptions=options;return {closePlayers(){},openYouTube(){return false;}};},
+    recordNavigation() {}, startPresence() {},initWorkspaceWindows(){},
     authorizedRelayUrl: async () => 'wss://relay.example/api/wisp/?ticket=test&transport=/',
     clearMember() { throw new Error('Reconnect must not clear the member session'); },
     signOut() {},
@@ -86,12 +89,14 @@ async function workspaceFixture(t) {
   }
   context.$scramjetController = { Controller };
   vm.runInContext(appSource.replace(/^import .*;\r?\n/gm, ''), context, { filename: 'workspace-app.js' });
-  await context.navigate('https://www.youtube.com/');
-  assert.equal(controllers.length, 1, 'workspace initialization must succeed');
+  if(options.initialize!==false){
+    await context.navigate('https://example.com/');
+    assert.equal(controllers.length,1,'workspace initialization must succeed');
+  }else for(let i=0;i<3;i++)await new Promise(resolve=>setImmediate(resolve));
   t.after(() => { for (const timer of timers) clearTimeout(timer); });
   return {
-    context, elements, element, controllers, transports, Tap, workerListeners, replacements,windowOptions,
-    frame: controllers[0].frame,tabs:vm.runInContext('browserTabs',context),
+    context, elements, element, controllers, transports, Tap, workerListeners, replacements,opened,historyUpdates,hasTimer:timer=>timers.has(timer),
+    frame: controllers[0]?.frame,tabs:vm.runInContext('browserTabs',context),
     setTransportFailure(error) { transportFailure = error; },
   };
 }
@@ -129,7 +134,7 @@ test('ordinary website navigation hooks accept relative paths without throwing o
 
 test('escaped document links reopen the Pages workspace after the upstream cache hook', async t => {
   const { frame, Tap, context } = await workspaceFixture(t);
-  const remote = new URL('https://www.youtube.com/watch?v=next&list=one');
+  const remote = new URL('https://example.com/watch?v=next&list=one');
   Tap.tap(frame.hooks.fetch.intercept, (_context, props) => {
     props.response = { status: 200, body: 'cached document' };
   }, new context.$scramjet.Plugin('scramjet-http-cache'));
@@ -198,7 +203,7 @@ test('an activated worker update reloads the shell once with the website address
   workerListeners.get('controllerchange')(); workerListeners.get('controllerchange')();
   assert.equal(replacements.length, 1);
   assert.equal(replacements[0].pathname, '/Canvas/workspace.html');
-  assert.equal(replacements[0].searchParams.get('goto'), 'https://www.youtube.com/');
+  assert.equal(replacements[0].searchParams.get('goto'), 'https://example.com/');
   assert.equal(replacements[0].searchParams.get('v'), 'test-revision');
 });
 
@@ -243,74 +248,64 @@ test('relay reconnect from a new tab preserves the shared controller and loaded 
   assert.equal(controllers.length,1);assert.equal(first.frame,originalFrame);assert.equal(originalFrame.reloads,undefined);assert.equal(controllers[0].frames.length,2);
 });
 
-test('YouTube links open the player from address input, page clicks and script navigation while preserving background pages and embeds',async t=>{
-  const {context,frame,Tap,element,windowOptions,tabs}=await workspaceFixture(t);
-  await context.navigate('https://example.com/');
-  const opened=[];
-  context.routeYoutube=(input,base,sourceTab)=>{const target=youtubeDestination(input,base);if(target){opened.push(target);windowOptions.onOpen(sourceTab);}return Boolean(target);};
-  vm.runInContext('windowTools.openYouTube=routeYoutube',context);
-  const previous=frame.destination;
-  await context.navigate('https://youtu.be/M7lc1UVf-VE?t=45');
-  assert.equal(frame.destination,previous,'opening the player must not replace the website frame');
-  assert.equal(opened.at(-1).video.start,45);
-  assert.equal(element('go').disabled,false);
-  const listeners=new Map();
-  const client={url:new URL('https://example.com/'),hooks:{lifecycle:Tap.create()}};
-  await Tap.dispatch(frame.hooks.init.post,{isTopLevel:true,client,window:{document:{addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener(){}}}},{});
-  let cancelled=false,stopped=false;
-  listeners.get('click')({button:0,target:{closest:()=>({href:'https://youtube.com/watch?v=M7lc1UVf-VE'})},preventDefault(){cancelled=true;},stopImmediatePropagation(){stopped=true;}});
-  assert.ok(cancelled&&stopped);
-  const beforeIntent=opened.length;
-  await Tap.dispatch(client.hooks.lifecycle.navigate,{}, {url:'https://youtube.com/watch?v=M7lc1UVf-VE'});
-  assert.equal(tabs.active.url,'https://example.com/','a canceled YouTube intent must preserve the source page URL');
-  assert.equal(tabs.active.frame,frame);assert.equal(opened.length,beforeIntent,'a lifecycle intent must defer opening to the actual fetch');
-  const props={};
-  await Tap.dispatch(frame.hooks.fetch.intercept,{parsed:{destination:'iframe',isIframe:false,url:new URL('https://www.youtube.com/')}},props);
-  assert.equal(props.response.status,204);assert.equal(opened.length,beforeIntent+1,'lifecycle plus fetch opens the viewer once');
-  for(const parsed of [{destination:'iframe',isIframe:true},{destination:'script',isIframe:false}]){
-    const result={};const count=opened.length;
-    await Tap.dispatch(frame.hooks.fetch.intercept,{parsed:{...parsed,url:new URL('https://www.youtube.com/embed/M7lc1UVf-VE')}},result);
-    assert.equal(result.response,undefined);assert.equal(opened.length,count);
+
+const directLink=fixture=>fixture.element('notice').children.find(node=>node.id==='youtube-direct-link');
+
+test('explicit address submission opens official YouTube separately and preserves all workspace tabs',async t=>{
+  const f=await workspaceFixture(t),first=f.tabs.active,firstFrame=first.frame;
+  const other=f.tabs.add();await f.context.navigate('https://www.wikipedia.org/',other);f.tabs.select(first.id);
+  const previous=firstFrame.destination,timer=first.timer,historyCount=f.historyUpdates.length;f.element('address').value='https://youtu.be/M7lc1UVf-VE?t=45';
+  let prevented=false;f.element('address-form').listeners.get('submit')({isTrusted:true,preventDefault(){prevented=true;}});
+  assert.equal(prevented,true);assert.deepEqual(f.opened,[['https://www.youtube.com/watch?v=M7lc1UVf-VE&t=45','_blank','noopener,noreferrer']]);
+  assert.equal(first.frame,firstFrame);assert.equal(firstFrame.destination,previous);assert.equal(first.timer,timer);assert.equal(f.hasTimer(timer),true,'explicit external navigation must preserve the active page loading timer');assert.equal(f.historyUpdates.length,historyCount,'opening an external page must preserve workspace history');assert.equal(first.url,'https://example.com/');assert.equal(f.tabs.all.length,2);assert.equal(f.tabs.active,first);assert.equal(other.url,'https://www.wikipedia.org/');assert.equal(f.controllers[0].frames.length,2);
+  assert.equal(f.element('address').value,first.url);assert.equal(f.element('go').disabled,false);
+  const link=directLink(f);assert.ok(link,'a normal clickable fallback remains when noopener returns null');assert.equal(link.href,f.opened[0][0]);assert.equal(link.target,'_blank');assert.equal(link.rel,'noopener noreferrer');assert.match(f.element('notice').textContent,/separate tab/);
+});
+
+test('only an ordinary trusted YouTube page click opens an external tab',async t=>{
+  const f=await workspaceFixture(t),listeners=new Map(),tab=f.tabs.active,frame=tab.frame;
+  const client={url:new URL('https://example.com/'),hooks:{lifecycle:f.Tap.create()}};
+  const remoteDocument={addEventListener:(name,callback)=>listeners.set(name,callback),removeEventListener:(name,callback)=>{if(listeners.get(name)===callback)listeners.delete(name);}};
+  await f.Tap.dispatch(frame.hooks.init.post,{isTopLevel:true,client,window:{document:remoteDocument}},{});
+  const click=changes=>{
+    let prevented=false,stopped=false;
+    const link={href:'https://www.google.com/url?q='+encodeURIComponent('https://youtu.be/M7lc1UVf-VE?t=45'),hasAttribute:()=>false};
+    const event={isTrusted:true,button:0,target:{closest:()=>link},preventDefault(){prevented=true;},stopImmediatePropagation(){stopped=true;},...changes};
+    listeners.get('click')(event);return {prevented,stopped};
+  };
+  for(const change of [{button:1},{ctrlKey:true},{metaKey:true},{shiftKey:true},{altKey:true},{isTrusted:false},{defaultPrevented:true},{target:{closest:()=>({href:'https://youtube.com/',hasAttribute:()=>true})}},{target:{closest:()=>({href:'https://example.com/next'})}}]){
+    assert.deepEqual(click(change),{prevented:false,stopped:false});assert.equal(f.opened.length,0);
   }
+  assert.deepEqual(click(),{prevented:true,stopped:true});assert.deepEqual(f.opened,[['https://www.youtube.com/watch?v=M7lc1UVf-VE&t=45','_blank','noopener,noreferrer']]);
+  assert.equal(tab.frame,frame);assert.equal(tab.url,'https://example.com/');assert.equal(frame.destination,'https://example.com/');
+  const staleClick=listeners.get('click');f.tabs.close(tab.id);const count=f.opened.length;
+  assert.equal(listeners.has('click'),false);staleClick({isTrusted:true,button:0,target:{closest:()=>({href:'https://youtube.com/'})},preventDefault(){throw new Error('Closed frame must ignore stale clicks');}});assert.equal(f.opened.length,count);
 });
 
-
-test('opening the viewer retires only a stale YouTube page and reused tabs ignore old frame events',async t=>{
-  const {context,frame,Tap,element,windowOptions,tabs,controllers}=await workspaceFixture(t);
-  const youtubeTab=tabs.active,iframe=youtubeTab.element,listeners=new Map();
-  const client={url:new URL('https://www.youtube.com/'),hooks:{lifecycle:Tap.create()}};
-  const remoteDocument={title:'YouTube',addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener:(name,fn)=>{if(listeners.get(name)===fn)listeners.delete(name);}};
-  await Tap.dispatch(frame.hooks.init.post,{isTopLevel:true,client,window:{document:remoteDocument}},{});
-  const other=tabs.add();await context.navigate('https://www.wikipedia.org/',other);const otherFrame=other.frame;
-  tabs.select(youtubeTab.id);
-  let opened=0;
-  context.routeYoutube=(input,base,sourceTab)=>{const target=youtubeDestination(input,base);if(target){opened++;windowOptions.onOpen(sourceTab);}return Boolean(target);};
-  vm.runInContext('windowTools.openYouTube=routeYoutube',context);
-  await context.navigate('https://youtu.be/M7lc1UVf-VE');
-  assert.equal(youtubeTab.frame,null);assert.equal(youtubeTab.url,'');assert.equal(youtubeTab.element,iframe);
-  assert.equal(iframe.src,'about:blank');assert.notEqual(iframe.removed,true);assert.equal(listeners.has('click'),false);
-  assert.ok(!controllers[0].frames.includes(frame));assert.equal(other.frame,otherFrame);assert.equal(other.url,'https://www.wikipedia.org/');
-  assert.equal(element('workspace').hidden,true);assert.match(element('notice').textContent,/video viewer/);
-  await context.navigate('https://example.com/',youtubeTab);
-  const replacement=youtubeTab.frame;assert.notEqual(replacement,frame);assert.equal(youtubeTab.element,iframe);assert.equal(controllers.length,1);
-  const count=opened;
-  await Tap.dispatch(client.hooks.lifecycle.navigate,{}, {url:'/watch?v=M7lc1UVf-VE'});
-  await Tap.dispatch(frame.hooks.fetch.preresponse,{parsed:{destination:'iframe',url:new URL('https://www.youtube.com/')}},{response:{status:403}});
-  const intercepted={};await Tap.dispatch(frame.hooks.fetch.intercept,{parsed:{destination:'iframe',isIframe:false,url:new URL('https://www.youtube.com/')}},intercepted);
-  await Tap.dispatch(frame.hooks.error.request,{rawrequest:{destination:'iframe'}},{});
-  assert.equal(intercepted.response,undefined);assert.equal(opened,count);assert.equal(youtubeTab.url,'https://example.com/');assert.equal(youtubeTab.frame,replacement);assert.equal(youtubeTab.warning,'');
-  tabs.select(other.id);assert.equal(element('address').value,'https://www.wikipedia.org/');assert.equal(other.frame,otherFrame);
+test('automatic navigation, committed documents, and redirects offer a direct link without popups or retired frames',async t=>{
+  const f=await workspaceFixture(t),first=f.tabs.active,firstFrame=first.frame;
+  await f.context.navigate('https://youtu.be/M7lc1UVf-VE');assert.equal(f.opened.length,0);assert.equal(directLink(f).href,'https://www.youtube.com/watch?v=M7lc1UVf-VE');assert.equal(first.url,'https://example.com/');
+  const other=f.tabs.add();await f.context.navigate('https://www.wikipedia.org/',other);const otherFrame=other.frame;
+  const client={url:new URL('https://www.youtube.com/'),hooks:{lifecycle:f.Tap.create()}};
+  await f.Tap.dispatch(firstFrame.hooks.init.post,{isTopLevel:true,client,window:{document:{title:'YouTube',addEventListener(){},removeEventListener(){}}}},{});
+  await f.Tap.dispatch(client.hooks.lifecycle.navigate,{}, {url:'/watch?v=M7lc1UVf-VE'});
+  const intercepted={};await f.Tap.dispatch(firstFrame.hooks.fetch.intercept,{parsed:{destination:'iframe',isIframe:false,url:new URL('https://www.youtube.com/watch?v=M7lc1UVf-VE')}},intercepted);
+  assert.equal(intercepted.response.status,204);assert.equal(f.opened.length,0);assert.equal(first.frame,firstFrame);assert.equal(first.url,'https://example.com/');assert.equal(f.controllers[0].frames.length,2);
+  assert.equal(f.tabs.active,other);assert.equal(other.frame,otherFrame);assert.equal(f.element('address').value,'https://www.wikipedia.org/');assert.equal(f.element('notice').hidden,true);
+  f.tabs.select(first.id);assert.equal(directLink(f).href,'https://www.youtube.com/watch?v=M7lc1UVf-VE');assert.match(f.element('notice').textContent,/Open.*directly on YouTube/);
+  for(const parsed of [{destination:'iframe',isIframe:true},{destination:'script',isIframe:false},{destination:'video',isIframe:false}]){
+    const props={};await f.Tap.dispatch(firstFrame.hooks.fetch.intercept,{parsed:{...parsed,url:new URL('https://www.youtube.com/embed/M7lc1UVf-VE')}},props);assert.equal(props.response,undefined);assert.equal(f.opened.length,0);
+  }
+  await f.context.navigate('https://example.com/next',first);assert.equal(directLink(f),undefined);assert.equal(first.directUrl,'');assert.equal(first.warning,'');assert.equal(first.frame,firstFrame);
 });
 
-test('an actually committed YouTube document is handed off without retiring an unrelated active tab',async t=>{
-  const {context,frame,Tap,windowOptions,tabs,controllers}=await workspaceFixture(t);
-  const old=tabs.active;await context.navigate('https://example.com/',old);
-  const other=tabs.add();await context.navigate('https://www.wikipedia.org/',other);const otherFrame=other.frame;
-  context.routeYoutube=(input,base,sourceTab)=>{const target=youtubeDestination(input,base);if(target)windowOptions.onOpen(sourceTab);return Boolean(target);};
-  vm.runInContext('windowTools.openYouTube=routeYoutube',context);
-  const client={url:new URL('https://www.youtube.com/'),hooks:{lifecycle:Tap.create()}};
-  const doc={addEventListener(){},removeEventListener(){}};
-  await Tap.dispatch(frame.hooks.init.post,{isTopLevel:true,client,window:{document:doc}},{});
-  assert.equal(old.frame,null);assert.equal(old.url,'');assert.equal(old.element.src,'about:blank');
-  assert.equal(tabs.active,other);assert.equal(other.frame,otherFrame);assert.equal(other.url,'https://www.wikipedia.org/');assert.equal(controllers[0].frames.length,1);
+test('an initial YouTube workspace URL supplies an explicit link instead of creating a popup or proxy frame',async t=>{
+  const href='https://majorand.github.io/Canvas/workspace.html?goto='+encodeURIComponent('https://youtu.be/M7lc1UVf-VE?t=45');
+  const f=await workspaceFixture(t,{href,initialize:false});assert.equal(f.opened.length,0);assert.equal(f.controllers.length,0);assert.equal(f.tabs.active.frame,null);assert.equal(f.tabs.active.url,'');assert.equal(f.element('workspace').hidden,true);
+  const link=directLink(f);assert.ok(link);assert.equal(link.href,'https://www.youtube.com/watch?v=M7lc1UVf-VE&t=45');assert.equal(link.target,'_blank');assert.equal(link.rel,'noopener noreferrer');
+});
+
+test('a browser rejecting external window creation still leaves a usable official YouTube link',async t=>{
+  const f=await workspaceFixture(t,{openError:new Error('Browser refused a new window')});await f.context.navigate('https://www.youtube.com/results?search_query=space',f.tabs.active,{userInitiated:true});
+  assert.equal(f.opened.length,1);assert.equal(directLink(f).href,'https://www.youtube.com/results?search_query=space');assert.equal(f.tabs.active.url,'https://example.com/');assert.equal(f.element('go').disabled,false);
 });

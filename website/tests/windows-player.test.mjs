@@ -1,19 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { youtubeVideo, youtubeEmbed, youtubeError } from '../public/youtube-url.mjs';
 import { fitWindow,moveWindow,resizeWindow } from '../public/window-geometry.mjs';
 import { floatingWindow } from '../public/floating-window.mjs';
 
-test('YouTube links accept video formats and timestamps while rejecting unrelated hosts and executable input',()=>{
-  const id='M7lc1UVf-VE';
-  for(const input of [id,'https://youtu.be/'+id,'https://www.youtube.com/watch?v='+id,'youtube.com/shorts/'+id,'https://m.youtube.com/live/'+id,'https://www.youtube-nocookie.com/embed/'+id]) assert.equal(youtubeVideo(input).id,id);
-  assert.equal(youtubeVideo('https://youtu.be/'+id+'?t=1h2m3s').start,3723);
-  assert.equal(youtubeVideo('https://www.youtube.com/watch?v='+id+'&start=30').start,30);
-  for(const input of ['javascript:alert(1)','https://youtube.com.attacker.test/watch?v='+id,'https://example.com/watch?v='+id,'https://user:secret@youtube.com/watch?v='+id,'https://youtube.com/playlist?list=invalid','https://youtu.be/not-an-id'])assert.throws(()=>youtubeVideo(input));
-  const embed=new URL(youtubeEmbed({id,start:45},'https://majorand.github.io'));
-  assert.equal(embed.origin,'https://www.youtube-nocookie.com');assert.equal(embed.searchParams.get('origin'),'https://majorand.github.io');assert.equal(embed.searchParams.get('start'),'45');assert.equal(embed.searchParams.get('autoplay'),'0');assert.equal(embed.searchParams.get('enablejsapi'),'1');
-  assert.match(youtubeError(153),/identify/);assert.match(youtubeError(150),/owner/);assert.match(youtubeError(100),/private/);
-});
 test('moving and resizing keep the title bar and window within the viewport, including small displays',()=>{
   const viewport={width:1200,height:800,top:48},start={x:100,y:100,width:600,height:450};
   assert.deepEqual(moveWindow(start,-200,-200,viewport),{x:0,y:48,width:600,height:450});
